@@ -2189,6 +2189,10 @@ def _show_sim_result(result, *, with_spy: bool = True) -> None:
             for t in trades
             if str(t.get("체결")) in ("매수", "매도", "잔량0")
         ]
+    # 표시 전용: 반복 매수 신호는 차트·신호 목록에서 뺀다 (매매·수익률은 그대로)
+    repeat_hidden = [m for m in marks if m.get("반복매수")]
+    if repeat_hidden:
+        marks = [m for m in marks if not m.get("반복매수")]
     chart_df = getattr(result, "chart_df", None)
     if chart_df is not None and not getattr(chart_df, "empty", True):
         _show_chart(
@@ -2198,7 +2202,15 @@ def _show_sim_result(result, *, with_spy: bool = True) -> None:
                 f"{result.name} · {result.start} ~ {result.end}",
             )
         )
-        st.caption("초록 ▲ 매수 신호 · 빨강 ▼ 매도 신호. 약한/보통/강할수록 마커가 큽니다.")
+        st.caption(
+            "초록 ▲ 매수 신호 · 빨강 ▼ 매도 신호. 약한/보통/강할수록 마커가 큽니다."
+            + (
+                f" 반복 매수 신호 {len(repeat_hidden)}개는 표시에서 뺐습니다"
+                " (수량·수익률 계산에는 그대로 들어갑니다)."
+                if repeat_hidden
+                else ""
+            )
+        )
     else:
         st.info("기간 차트를 그릴 일봉이 없습니다. 시뮬레이션을 다시 실행하세요.")
     fills = {str(t.get("날짜")): t for t in trades}

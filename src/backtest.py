@@ -17,7 +17,7 @@ from .data import (
     to_market_wall,
 )
 from .universe import BAR_NAMES, INTRA_TIMEFRAMES
-from .signals import period_return, recommend
+from .signals import REPEAT_BUY_DAYS, REPEAT_BUY_TOL, _daily_closes, period_return, recommend
 
 DEFAULT_SIM = {
     "buy_weak": 10,
@@ -118,6 +118,7 @@ class BacktestResult:
     error: str | None = None
     invested: float = 0.0
     daily: list = field(default_factory=list)
+    repeat_buys_hidden: int = 0
 
 
 def _window(df: pd.DataFrame, as_of: date, days: int) -> pd.DataFrame:
@@ -173,6 +174,117 @@ def _sell_qty(action: str, shares: float, share_cut: float, sell_pct: dict, sell
     if qty <= 0:
         return 0.0
     return min(qty, shares)
+
+
+def _eval_day(
+    market: str,
+    ticker: str,
+    as_of: date,
+    df_main: pd.DataFrame,
+    df_1d: pd.DataFrame,
+    df_1m_src: pd.DataFrame,
+    lookback_days: int,
+    rule: dict | None,
+    option_walls,
+    end: date,
+    daily_long_until,
+):
+    """하루치 분석·신호. (분석, 신호, 가격) 또는 데이터가 없으면 None."""
+    w = _window(df_main, as_of, lookback_days)
+    if w.empty:
+        return None
+    px = float(w["close"].iloc[-1])
+    an = analyze(
+        w,
+        as_of=as_of,
+        spot_price=px,
+        price_source="해당일 종가",
+        lookback_days=lookback_days,
+    )
+    src_6m = _window(df_1d, as_of, 200) if df_1d is not None and not df_1d.empty else w
+    chg6 = period_return(src_6m, as_of, px, 180)
+
+    w1m = None
+    if df_1m_src is not None and not df_1m_src.empty:
+        w1m = _window(df_1m_src, as_of, 30)
+    if w1m is None or getattr(w1m, "empty", True) or len(w1m) < 24:
+        try:
+            got_1m, meta_1m_day = fetch_ohlcv(market, ticker, as_of, 30, "1h")
+            if (
+                str((meta_1m_day or {}).get("timeframe") or "") == "1h"
+                and got_1m is not None
+                and not got_1m.empty
+            ):
+                w1m = got_1m
+        except Exception:
+            pass
+    if w1m is not None and getattr(w1m, "empty", True):
+        w1m = None
+    walls = None
+    if option_walls and str(market or "").upper() == "US" and as_of >= end - timedelta(days=1):
+        walls = option_walls
+    try:
+        sig = recommend(
+            an,
+            six_month_chg=chg6,
+            lookback_days=lookback_days,
+            rule=rule,
+            option_walls=walls,
+            market=market,
+            ticker=ticker,
+            df_1m=w1m,
+            daily_long=daily_long_until(as_of),
+        )
+    except TypeError:
+        sig = recommend(
+            an,
+            six_month_chg=chg6,
+            lookback_days=lookback_days,
+            rule=rule,
+            market=market,
+            ticker=ticker,
+            df_1m=w1m,
+        )
+    return an, sig, px
+
+
+def _repeat_buy_by_history(an, sig, prior_days: list[dict], days: int = REPEAT_BUY_DAYS) -> bool:
+    """표시 전용. 앱의 '하락 중 반복 매수' 경고와 같은 조건이지만, 직전 매수 여부는 시뮬레이션이
+    그 날 직접 낸 신호(prior_days, 시뮬레이션 시작 전 준비 기간 포함)로 본다.
+    조건: 오늘 매수 + 20일 신저가 종가 + 직전 20거래일 안에 더 높은 가격의 매수 신호.
+    오류가 나면 False(신호를 그대로 표시)."""
+    try:
+        if sig is None or sig.action not in BUY_ACTIONS:
+            return False
+        price = float(getattr(an, "price", 0) or 0)
+        closes_d = _daily_closes(getattr(an, "df", None), price)
+        if price <= 0 or len(closes_d) < 2:
+            return False
+        if price > min(closes_d[-days:]) * (1.0 + REPEAT_BUY_TOL):
+            return False
+        for p in reversed(list(prior_days)[-days:]):
+            if str(p.get("신호") or "") not in BUY_ACTIONS:
+                continue
+            if float(p.get("가격") or 0) > price * (1.0 + REPEAT_BUY_TOL):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _warmup_days(df: pd.DataFrame, start: date, n: int = REPEAT_BUY_DAYS) -> list:
+    """시뮬레이션 시작 전 n거래일. 반복 매수 판단(직전 20거래일)에만 쓴다."""
+    try:
+        ds = sorted(
+            {
+                (ts.date() if hasattr(ts, "date") else ts)
+                for ts in df.index
+                if (ts.date() if hasattr(ts, "date") else ts) < start
+            }
+        )
+        return ds[-n:]
+    except Exception:
+        return []
 
 
 def run_backtest(
@@ -370,66 +482,25 @@ def run_backtest(
     signals: list[dict] = []
     daily: list[dict] = []
     lot = _lot(market)
+    warmup_hist: list[dict] = []
+    warmup_days = _warmup_days(df_1d if df_1d is not None and not df_1d.empty else df_main, start)
 
-    for i, as_of in enumerate(days, 1):
-        if progress:
-            progress(i, len(days), as_of)
-        w = _window(df_main, as_of, lookback_days)
-        if w.empty:
-            continue
-        px = float(w["close"].iloc[-1])
-        last_px = px
-        an = analyze(
-            w,
-            as_of=as_of,
-            spot_price=px,
-            price_source="해당일 종가",
-            lookback_days=lookback_days,
+    for i, as_of in enumerate(warmup_days + days, 1):
+        if progress and as_of >= start:
+            progress(i - len(warmup_days), len(days), as_of)
+        got = _eval_day(
+            market, ticker, as_of, df_main, df_1d, df_1m_src, lookback_days, rule,
+            option_walls, end, _daily_long_until,
         )
-        src_6m = _window(df_1d, as_of, 200) if df_1d is not None and not df_1d.empty else w
-        chg6 = period_return(src_6m, as_of, px, 180)
-
-        w1m = None
-        if df_1m_src is not None and not df_1m_src.empty:
-            w1m = _window(df_1m_src, as_of, 30)
-        if w1m is None or getattr(w1m, "empty", True) or len(w1m) < 24:
-            try:
-                got_1m, meta_1m_day = fetch_ohlcv(market, ticker, as_of, 30, "1h")
-                if (
-                    str((meta_1m_day or {}).get("timeframe") or "") == "1h"
-                    and got_1m is not None
-                    and not got_1m.empty
-                ):
-                    w1m = got_1m
-            except Exception:
-                pass
-        if w1m is not None and getattr(w1m, "empty", True):
-            w1m = None
-        walls = None
-        if option_walls and str(market or "").upper() == "US" and as_of >= end - timedelta(days=1):
-            walls = option_walls
-        try:
-            sig = recommend(
-                an,
-                six_month_chg=chg6,
-                lookback_days=lookback_days,
-                rule=rule,
-                option_walls=walls,
-                market=market,
-                ticker=ticker,
-                df_1m=w1m,
-                daily_long=_daily_long_until(as_of),
-            )
-        except TypeError:
-            sig = recommend(
-                an,
-                six_month_chg=chg6,
-                lookback_days=lookback_days,
-                rule=rule,
-                market=market,
-                ticker=ticker,
-                df_1m=w1m,
-            )
+        if got is None:
+            continue
+        an, sig, px = got
+        if as_of < start:
+            # 준비 기간: 반복 매수 판단용으로만 기록 (매매·통계에는 넣지 않음)
+            warmup_hist.append({"날짜": as_of.isoformat(), "신호": sig.action, "가격": px})
+            continue
+        last_px = px
+        repeat_flag = _repeat_buy_by_history(an, sig, warmup_hist + daily)
 
         action = sig.action
         counts[action] = counts.get(action, 0) + 1
@@ -445,14 +516,16 @@ def run_backtest(
         }
         daily.append({"날짜": as_of.isoformat(), "신호": action, "합산%": sig.score_pct, "가격": px})
         if action in BUY_ACTIONS or action in SELL_ACTIONS:
-            signals.append(
-                {
-                    "날짜": as_of.isoformat(),
-                    "신호": action,
-                    "합산%": sig.score_pct,
-                    "가격": px,
-                }
-            )
+            mark = {
+                "날짜": as_of.isoformat(),
+                "신호": action,
+                "합산%": sig.score_pct,
+                "가격": px,
+            }
+            if repeat_flag:
+                # 표시 전용: 시뮬레이션 차트·신호 목록에서 숨김 (매매·수익률은 그대로)
+                mark["반복매수"] = True
+            signals.append(mark)
 
         if action in buy_map:
             qty = _floor_lot(float(buy_map[action]), lot)
@@ -491,6 +564,7 @@ def run_backtest(
     result.trades = trades
     result.signals = signals
     result.daily = daily
+    result.repeat_buys_hidden = sum(1 for m in signals if m.get("반복매수"))
     return result
 
 
