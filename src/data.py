@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from .timeouts import call_with_timeout, deadline_passed
 from .universe import BAR_NAMES, CRYPTO, INTRA_TIMEFRAMES
 
 MARKET_TZ = {
@@ -55,7 +56,7 @@ def load_kr_listing() -> pd.DataFrame:
 
     import FinanceDataReader as fdr
 
-    listing = fdr.StockListing("KRX")
+    listing = call_with_timeout(lambda: fdr.StockListing("KRX"), FDR_TIMEOUT_SEC + 15)
     listing = listing.rename(columns={"Code": "Code", "Name": "Name"})
     if "Code" not in listing.columns and "Symbol" in listing.columns:
         listing = listing.rename(columns={"Symbol": "Code"})
@@ -141,11 +142,19 @@ def _frame_from_recs(recs: list[dict]) -> pd.DataFrame:
     return _normalize_ohlcv(raw)
 
 
-def _fetch_fdr(code: str, start: date, end: date) -> pd.DataFrame:
-    import FinanceDataReader as fdr
+FDR_TIMEOUT_SEC = 25.0
 
-    raw = fdr.DataReader(code, start.isoformat(), end.isoformat())
-    return _normalize_ohlcv(raw)
+
+def _fetch_fdr(code: str, start: date, end: date) -> pd.DataFrame:
+    """FinanceDataReader 는 요청 시간 제한이 없어서, 정해진 시간 안에 안 오면 포기하고 다음 출처로 넘어간다."""
+
+    def _run() -> pd.DataFrame:
+        import FinanceDataReader as fdr
+
+        raw = fdr.DataReader(code, start.isoformat(), end.isoformat())
+        return _normalize_ohlcv(raw)
+
+    return call_with_timeout(_run, FDR_TIMEOUT_SEC)
 
 
 def _index_naive_wall(idx) -> pd.DatetimeIndex:
@@ -357,6 +366,9 @@ def _fetch_yahoo_chart(symbol: str, start: date, end: date, interval: str = "60m
         for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
             tries = 2 if "range" in query else 3
             for attempt in range(tries):
+                if deadline_passed():
+                    _mark_yahoo(False)
+                    return pd.DataFrame()
                 try:
                     resp = requests.get(
                         f"https://{host}/v8/finance/chart/{symbol}",

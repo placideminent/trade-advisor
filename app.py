@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import copy
 import html
+import json
 import os
+import queue
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from functools import partial
 
@@ -43,12 +45,16 @@ from src.data import (
     search_kr,
 )
 from src.options import fetch_option_walls
+from src.timeouts import deadline_passed, set_deadline
 from src.fundamentals import fetch_fundamentals, fmt_per, fmt_pct, fmt_pp, per_gap_text
 
 from src.prefs import (
     COOKIE_NAME,
     MAX_FAVORITES,
     UID_COOKIE_NAME,
+    FavBoardWriter,
+    load_fav_board,
+    schedule_remote_save,
     cookie_set_html,
     decode_cookie,
     format_uid,
@@ -1035,6 +1041,10 @@ def _bootstrap_prefs() -> None:
     st.session_state._prefs_await_ls = False
     if not uid:
         uid = new_uid()
+        # 임시 코드: 저장된 코드를 못 찾았을 때만. 빈 임시 코드는 파일에 남기지 않는다.
+        st.session_state._prefs_temp_uid = uid
+    elif st.session_state.get("_prefs_temp_uid") != uid:
+        st.session_state.pop("_prefs_temp_uid", None)
     sources = []
     if cookie_data and (not cookie_data.get("uid") or cookie_data.get("uid") == uid):
         sources.append(cookie_data)
@@ -1088,11 +1098,16 @@ def _persist_prefs(rule: dict) -> None:
     except Exception:
         write_browser_store(uid, "")
     snap = snapshot_key(payload)
+    fav_key = json.dumps(payload.get("favorites") or [], sort_keys=True, ensure_ascii=False)
+    prev_fav_key = st.session_state.get("_prefs_fav_key")
+    st.session_state._prefs_fav_key = fav_key
+    fav_changed = prev_fav_key is not None and prev_fav_key != fav_key
+    empty_temp = st.session_state.get("_prefs_temp_uid") == uid and not payload.get("favorites")
     just_booted = bool(st.session_state.pop("_prefs_just_booted", False))
     force_cookie = bool(st.session_state.pop("_prefs_cookie_force", False))
     force_remote = bool(st.session_state.pop("_prefs_force_remote", False))
     if st.session_state.get("_prefs_snapshot") == snap:
-        if just_booted and uid:
+        if just_booted and uid and not empty_temp:
             save_user_prefs_file(uid, payload)
         if force_remote and uid and remote_enabled():
             st.session_state._prefs_remote_ok = save_user_prefs_remote(uid, payload)
@@ -1109,6 +1124,8 @@ def _persist_prefs(rule: dict) -> None:
     save_user_prefs_file(uid, payload)
     if force_remote and uid and remote_enabled():
         st.session_state._prefs_remote_ok = save_user_prefs_remote(uid, payload)
+    elif fav_changed and uid:
+        schedule_remote_save(uid, payload)  # 즐겨찾기가 바뀌면 버튼 없이도 클라우드에 저장
     try:
         st.session_state._prefs_cookie_html = cookie_set_html(payload, force=force_cookie)
     except TypeError:
@@ -1687,6 +1704,8 @@ def _load_ohlcv(
     tries = 1 + max(0, int(retries))
     for i in range(tries):
         if i:
+            if deadline_passed():
+                break
             time.sleep(min(0.8 * i, 2.4))
         try:
             if cached:
@@ -1708,11 +1727,12 @@ def _quick_signal(
     timeframe: str,
     rule: dict,
     cached: bool = True,
+    load_retries: int = 2,
 ) -> dict:
     as_of = min(as_of, market_today(market))
     try:
         df, meta = _load_ohlcv(
-            market, ticker, as_of, lookback_days, timeframe, retries=2, cached=cached
+            market, ticker, as_of, lookback_days, timeframe, retries=load_retries, cached=cached
         )
         df = df.copy()
         meta = dict(meta)
@@ -1792,26 +1812,96 @@ def _quick_signal(
     }
 
 
-def _parallel_jobs(jobs: list, worker, label: str) -> list:
-    """여러 종목을 동시에 돌린다. jobs는 (표시이름, payload). 순서는 그대로 돌려준다."""
+class TickerTimeout(Exception):
+    """종목 하나가 정해진 시간 안에 끝나지 않았을 때."""
+
+
+FAV_TICKER_TIMEOUT_SEC = 45.0
+FAV_LOAD_RETRIES = 1
+
+
+def _parallel_jobs(
+    jobs: list,
+    worker,
+    label: str,
+    *,
+    per_job_timeout: float | None = None,
+    on_done=None,
+    on_update=None,
+) -> list:
+    """여러 종목을 동시에 돌린다. jobs는 (표시이름, payload). 순서는 그대로 돌려준다.
+
+    per_job_timeout: 종목마다 시작한 뒤 이 초가 지나면 TickerTimeout 으로 처리하고 다음으로 넘어간다
+      (느린 종목 하나가 전체를 막지 않는다). 늦게 끝난 결과는 on_done 으로만 전달된다.
+    on_done(i, result): 종목이 끝날 때마다 워커 스레드에서 부른다(타임아웃은 메인에서). 저장용.
+    on_update(done_idx, running_idx): 메인 스레드에서 상태가 바뀔 때마다 부른다. 화면 갱신용.
+    """
     n = len(jobs)
     if n == 0:
         return []
     out: list = [None] * n
     bar = st.progress(0, text=label)
-    workers = min(8, max(1, n))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {pool.submit(worker, payload): i for i, (_name, payload) in enumerate(jobs)}
-        done = 0
-        for fut in as_completed(futs):
-            i = futs[fut]
-            name = jobs[i][0]
+    max_workers = min(8, max(1, n))
+    inbox: "queue.Queue" = queue.Queue()
+    finished: set[int] = set()
+    started: dict[int, float] = {}
+
+    def _call_done(i: int, res) -> None:
+        if on_done is None:
+            return
+        try:
+            on_done(i, res)
+        except Exception:
+            pass
+
+    def _run(i: int, payload) -> None:
+        if per_job_timeout:
+            set_deadline(time.monotonic() + float(per_job_timeout))
+        try:
+            res = worker(payload)
+        except Exception as extra:
+            res = extra
+        _call_done(i, res)
+        inbox.put((i, res))
+
+    nxt = 0
+    first = True
+    while len(finished) < n:
+        while nxt < n and len(started) - len([j for j in started if j in finished]) < max_workers:
+            started[nxt] = time.monotonic()
+            threading.Thread(target=_run, args=(nxt, jobs[nxt][1]), daemon=True).start()
+            nxt += 1
+        changed = False
+        try:
+            i, res = inbox.get(timeout=0.4)
+            if i not in finished:
+                out[i] = res
+                finished.add(i)
+                changed = True
+        except queue.Empty:
+            pass
+        if per_job_timeout:
+            now = time.monotonic()
+            for j, t0 in list(started.items()):
+                if j not in finished and now - t0 > per_job_timeout:
+                    err = TickerTimeout(f"시간 초과 ({int(per_job_timeout)}초) · 이 종목만 건너뜀")
+                    out[j] = err
+                    finished.add(j)
+                    _call_done(j, err)
+                    changed = True
+        running = [j for j in started if j not in finished]
+        names = [str(jobs[j][0]) for j in running][:3]
+        extra_n = max(0, len(running) - len(names))
+        tail = ""
+        if names:
+            tail = " · 계산 중: " + ", ".join(names) + (f" 외 {extra_n}" if extra_n else "")
+        if on_update is not None and (changed or first):
             try:
-                out[i] = fut.result()
-            except Exception as extra:
-                out[i] = extra
-            done += 1
-            bar.progress(min(done / n, 1.0), text=f"{label} {done}/{n} · {name}")
+                on_update(set(finished), set(running))
+            except Exception:
+                pass
+        first = False
+        bar.progress(min(len(finished) / n, 1.0), text=f"{label} {len(finished)}/{n}{tail}")
     bar.empty()
     return out
 
@@ -1883,20 +1973,18 @@ def _fav_bar_markup(
     return f"<div class='{css_class} fav-bar'><div class='fav-meta'>{meta_e}</div>{body}</div>"
 
 
-def _render_fav_row(row: dict, as_of, *, analyzed: bool, jump_page: str = "종목 분석", key_prefix: str = "") -> None:
-    cols = st.columns([6, 1], gap="small", vertical_alignment="center")
-    safe = f"{key_prefix}{row['market']}_{str(row.get('ticker') or '').replace('.', '_')}"
+def _fav_bar_html(row: dict, *, analyzed: bool, note: str = "", main: str = "") -> tuple[str, bool, str]:
+    """즐겨찾기 색 막대 한 줄의 HTML. (html, 눌러서 이동 가능한지, 종류) 를 돌려준다."""
     name = row.get("name") or row.get("ticker")
-    ticker = row.get("ticker")
-    meta = f"{name} ({ticker})"
+    meta = f"{name} ({row.get('ticker')})" + (f" · {note}" if note else "")
     css = "action-hold"
-    main = "아직 분석하지 않음"
+    text = main or "아직 분석하지 않음"
     clickable = False
     kind = "hold"
     if not analyzed:
         pass
     elif row.get("error"):
-        main = f"계산 실패: {row['error']}"
+        text = f"계산 실패: {row['error']}"
     else:
         action = row.get("action") or "홀딩"
         action_base = row.get("action_base") or action
@@ -1905,26 +1993,27 @@ def _render_fav_row(row: dict, as_of, *, analyzed: bool, jump_page: str = "종�
         price_txt = _fmt(row["price"]) if row.get("price") else "-"
         label = (row.get("price_label") or "").strip() or "가격"
         clickable = True
-    with cols[0]:
-        if clickable:
-            if row.get("option_applied"):
-                act_txt = f"기존 {action_base} {row.get('score_pct_base')}%"
-                sc_txt = f"옵션 {action} {row.get('score_pct')}%"
-            else:
-                act_txt = f"제안 {action}"
-                sc_txt = f"합산 {row.get('score_pct')}%"
-            st.markdown(
-                _fav_bar_markup(
-                    css,
-                    meta,
-                    price=f"{label} {price_txt}",
-                    action=act_txt,
-                    score=sc_txt,
-                ),
-                unsafe_allow_html=True,
-            )
+        if row.get("option_applied"):
+            act_txt = f"기존 {action_base} {row.get('score_pct_base')}%"
+            sc_txt = f"옵션 {action} {row.get('score_pct')}%"
         else:
-            st.markdown(_fav_bar_markup(css, meta, main), unsafe_allow_html=True)
+            act_txt = f"제안 {action}"
+            sc_txt = f"합산 {row.get('score_pct')}%"
+        return (
+            _fav_bar_markup(css, meta, price=f"{label} {price_txt}", action=act_txt, score=sc_txt),
+            clickable,
+            kind,
+        )
+    return _fav_bar_markup(css, meta, text), clickable, kind
+
+
+def _render_fav_row(row: dict, as_of, *, analyzed: bool, jump_page: str = "종목 분석", key_prefix: str = "") -> None:
+    cols = st.columns([6, 1], gap="small", vertical_alignment="center")
+    safe = f"{key_prefix}{row['market']}_{str(row.get('ticker') or '').replace('.', '_')}"
+    name = row.get("name") or row.get("ticker")
+    bar_html, clickable, kind = _fav_bar_html(row, analyzed=analyzed)
+    with cols[0]:
+        st.markdown(bar_html, unsafe_allow_html=True)
         if clickable and row.get("warning"):
             st.caption(row["warning"])
         if clickable:
@@ -1949,6 +2038,24 @@ def _render_fav_row(row: dict, as_of, *, analyzed: bool, jump_page: str = "종�
             on_click=partial(_remove_fav, row["market"], row["ticker"]),
             use_container_width=True,
         )
+
+
+def _current_fav_board(board_key: str) -> dict:
+    """화면 세션의 결과 보드. 세션이 새로 열렸거나(새로고침) 분석이 끊겼으면 저장 파일에서 이어받는다."""
+    board = st.session_state.get(board_key) or {}
+    try:
+        uid = normalize_uid(st.session_state.get("prefs_uid"))
+        if uid and (not board or board.get("partial")):
+            disk = load_fav_board(uid, board_key)
+            if disk and (
+                not board
+                or (disk.get("run_id") == board.get("run_id") and float(disk.get("ts") or 0) > float(board.get("ts") or 0))
+            ):
+                st.session_state[board_key] = disk
+                board = disk
+    except Exception:
+        pass
+    return board
 
 
 def _render_favorites(
@@ -1976,6 +2083,7 @@ def _render_favorites(
         st.info("아직 즐겨찾기한 종목이 없습니다. 위에서 검색해 추가하세요.")
         return
     run = st.button("분석하기", type="primary", width="stretch", key=run_key)
+    live_ph = st.empty()
     if run:
         _cached_ohlcv.clear()
         _cached_spot.clear()
@@ -2010,33 +2118,84 @@ def _render_favorites(
                 payload["timeframe"],
                 payload["rule"],
                 cached=False,
+                load_retries=FAV_LOAD_RETRIES,
             )
             row["name"] = payload["name"] or row.get("name") or payload["ticker"]
             return row
 
-        raw = _parallel_jobs(jobs, _fav_job, "즐겨찾기 계산 중")
-        results = []
-        for item, row in zip(favs, raw):
-            if isinstance(row, dict):
-                results.append(row)
-            else:
-                results.append(
-                    {
-                        "market": item["market"],
-                        "ticker": item["ticker"],
-                        "name": item.get("name") or item["ticker"],
-                        "error": str(row)[:160],
-                    }
-                )
-        st.session_state[board_key] = {
-            "as_of": as_of.isoformat(),
-            "lookback": lookback_label,
-            "results": results,
+        # 이전 결과는 분석 중에도 화면에 남긴다. 같은 조건이면 저장 보드의 바탕으로도 쓴다.
+        prev_board = _current_fav_board(board_key)
+        prev_rows = {
+            (r.get("fav_key") or _fav_row_key(r.get("market"), r.get("ticker"))): r
+            for r in (prev_board.get("results") or [])
         }
+        keys = [_fav_row_key(item["market"], item["ticker"]) for item in favs]
+        same_prev = (
+            prev_board.get("as_of") == as_of.isoformat() and prev_board.get("lookback") == lookback_label
+        )
+        writer = FavBoardWriter(
+            st.session_state.get("prefs_uid"),
+            board_key,
+            as_of.isoformat(),
+            lookback_label,
+            keys,
+            {k: prev_rows[k] for k in keys if k in prev_rows} if same_prev else {},
+        )
+
+        def _row_of(item: dict, res) -> dict:
+            fav_key = _fav_row_key(item["market"], item["ticker"])
+            if isinstance(res, dict):
+                return {**res, "fav_key": fav_key}
+            return {
+                "market": item["market"],
+                "ticker": item["ticker"],
+                "name": item.get("name") or item["ticker"],
+                "error": str(res)[:160],
+                "fav_key": fav_key,
+            }
+
+        def _on_done(i: int, res) -> None:  # 끝나는 즉시 파일에 저장 (새로고침·끊김 대비)
+            writer.put(keys[i], _row_of(favs[i], res))
+
+        def _on_update(done_idx: set, running_idx: set) -> None:  # 이전 카드를 지우지 않고 갱신
+            parts = []
+            for idx, item in enumerate(favs):
+                key = keys[idx]
+                if key in writer.fresh:
+                    html_, _c, _k = _fav_bar_html(writer.rows[key], analyzed=True)
+                elif key in prev_rows:
+                    html_, _c, _k = _fav_bar_html(prev_rows[key], analyzed=True, note="이전 결과 · 갱신 중" if idx in running_idx else "이전 결과 · 대기 중")
+                else:
+                    html_, _c, _k = _fav_bar_html(item, analyzed=False, main="계산 중…" if idx in running_idx else "대기 중…")
+                parts.append(html_)
+            live_ph.markdown("".join(parts), unsafe_allow_html=True)
+            st.session_state[board_key] = writer.board()
+
+        _on_update(set(), set())
+        _parallel_jobs(
+            jobs,
+            _fav_job,
+            "즐겨찾기 계산 중",
+            per_job_timeout=FAV_TICKER_TIMEOUT_SEC,
+            on_done=_on_done,
+            on_update=_on_update,
+        )
+        writer.finish()
+        st.session_state[board_key] = writer.board()
+        live_ph.empty()
+        results = st.session_state[board_key]["results"]
         n_fail = sum(1 for r in results if r.get("error"))
-        if n_fail:
-            st.warning(f"{n_fail}종목은 시세를 받지 못했습니다. **분석하기**를 다시 누르면 전부 다시 받습니다.")
-    board = st.session_state.get(board_key) or {}
+        slow = [r.get("name") or r.get("ticker") for r in results if str(r.get("error") or "").startswith("시간 초과")]
+        if slow:
+            st.warning(
+                f"{len(slow)}종목은 시간 안에 받지 못해 건너뛰었습니다: {', '.join(map(str, slow))}. "
+                "나머지는 정상입니다. **분석하기**를 다시 누르면 다시 받습니다."
+            )
+        if n_fail - len(slow) > 0:
+            st.warning(f"{n_fail - len(slow)}종목은 시세를 받지 못했습니다. **분석하기**를 다시 누르면 전부 다시 받습니다.")
+    board = _current_fav_board(board_key)
+    if board.get("partial") and not run:
+        st.caption("분석이 중간에 끊겼습니다. 끝난 종목은 새 결과, 나머지는 이전 결과입니다. **분석하기**를 다시 누르면 전체를 갱신합니다.")
     same_ctx = (
         board.get("as_of") == as_of.isoformat()
         and board.get("lookback") == lookback_label
@@ -2044,7 +2203,7 @@ def _render_favorites(
     by_key = {}
     if same_ctx:
         for row in board.get("results") or []:
-            by_key[_fav_row_key(row.get("market"), row.get("ticker"))] = row
+            by_key[row.get("fav_key") or _fav_row_key(row.get("market"), row.get("ticker"))] = row
     elif board:
         st.caption("시점이나 조회 기간이 바뀌었습니다. 다시 **분석하기**를 누르면 이 조건으로 계산합니다.")
     for item in favs:

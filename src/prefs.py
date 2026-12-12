@@ -14,8 +14,11 @@ import base64
 import gzip
 import json
 import os
+import re
 import secrets
 import threading
+import time
+import uuid
 from pathlib import Path
 
 import requests
@@ -553,21 +556,31 @@ def cookie_set_html(data: dict, *, force: bool = False) -> str:
 
 
 def localstorage_boot_html() -> str:
-    """쿠키가 없는 모바일에서 localStorage 저장 코드만 주소로 한 번 붙인다."""
+    """쿠키·주소에 저장 코드가 없을 때, 이 브라우저 localStorage 의 저장 코드를 주소로 붙인다.
+
+    예전에는 탭당 한 번만 했어서 새로고침하면 임시 코드가 새로 생겼다.
+    이제는 새로고침할 때마다 확인하고, 연속 리다이렉트(루프)만 8초 간격으로 막는다.
+    저장된 설정 토큰이 짧으면 같이 붙여, 서버 파일이 지워졌어도 즐겨찾기를 되살린다.
+    """
     return (
         "<script>(function(){try{"
         "var url=new URL(window.location.href);"
         "if(url.searchParams.get('_u'))return;"
-        "if(sessionStorage.getItem('ta_boot')==='1')return;"
-        "sessionStorage.setItem('ta_boot','1');"
+        "var now=Date.now();"
+        "var last=0;"
+        "try{last=parseInt(sessionStorage.getItem('ta_boot_ts')||'0',10)||0;}catch(e){}"
+        "if(now-last<8000)return;"
         "var u=null;"
         "try{u=localStorage.getItem('ta_uid');}catch(e){}"
         "if(!u)return;"
         "u=String(u).toUpperCase().replace(/[^A-Z0-9]/g,'');"
         "if(u.length!==8)return;"
+        "try{sessionStorage.setItem('ta_boot_ts',String(now));}catch(e){}"
         "var sec=(location.protocol==='https:')?';Secure':'';"
         "document.cookie='ta_uid='+u+';path=/;max-age=31536000;SameSite=Lax'+sec;"
         "url.searchParams.set('_u',u);"
+        "try{var t=localStorage.getItem('ta_prefs_'+u)||'';"
+        "if(t && t.length<=3000 && !url.searchParams.get('_p'))url.searchParams.set('_p',t);}catch(e){}"
         "window.location.replace(url.toString());"
         "}catch(e){}})();</script>"
     )
@@ -747,3 +760,159 @@ def save_user_prefs_remote(uid: str, data: dict) -> bool:
     except (requests.RequestException, ValueError, TypeError) as extra:
         _set_remote_error(f"Gist 저장 오류: {extra}")
         return False
+
+
+# ── 즐겨찾기 분석 결과 보드: 종목이 끝날 때마다 저장해 새로고침·끊김에도 남긴다 ──
+
+_BOARD_LOCK = threading.Lock()
+
+
+def _board_paths(uid: str, board_key: str) -> list[Path]:
+    safe_key = re.sub(r"[^A-Za-z0-9_]", "", str(board_key or "fav_board")) or "fav_board"
+    name = f"board_{uid}_{safe_key}.json"
+    return [
+        Path.home() / ".trade-advisor" / name,
+        Path(__file__).resolve().parent.parent / ".cache" / name,
+    ]
+
+
+def _json_default(obj):
+    try:
+        import numpy as np
+
+        if isinstance(obj, np.generic):
+            return obj.item()
+    except Exception:
+        pass
+    return str(obj)
+
+
+def save_fav_board(uid: str, board_key: str, board: dict) -> None:
+    uid = normalize_uid(uid)
+    if not uid or not isinstance(board, dict):
+        return
+    payload = json.dumps(board, ensure_ascii=False, default=_json_default)
+    with _BOARD_LOCK:
+        for path in _board_paths(uid, board_key):
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
+                tmp.write_text(payload, encoding="utf-8")
+                os.replace(tmp, path)
+            except OSError:
+                continue
+
+
+def load_fav_board(uid: str, board_key: str) -> dict | None:
+    uid = normalize_uid(uid)
+    if not uid:
+        return None
+    best = None
+    for path in _board_paths(uid, board_key):
+        try:
+            if not path.is_file():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("results"), list):
+            if best is None or float(data.get("ts") or 0) > float(best.get("ts") or 0):
+                best = data
+    return best
+
+
+class FavBoardWriter:
+    """종목 결과가 나올 때마다 보드를 파일에 쓴다. 워커 스레드에서 불러도 안전하다.
+
+    새 분석이 시작되면 run_id 가 바뀌므로, 끊긴 예전 분석의 늦은 결과가 새 결과를 덮지 못한다.
+    """
+
+    def __init__(self, uid: str, board_key: str, as_of_iso: str, lookback: str, order: list[str], base_rows: dict[str, dict]):
+        self.uid = normalize_uid(uid)
+        self.board_key = board_key
+        self.as_of_iso = as_of_iso
+        self.lookback = lookback
+        self.order = list(order)
+        self.rows: dict[str, dict] = {k: v for k, v in base_rows.items() if k in set(order)}
+        self.fresh: set[str] = set()
+        self.run_id = uuid.uuid4().hex
+        self.partial = True
+        self._lock = threading.RLock()
+        self._active = bool(self.uid)
+        self._started = time.time()
+        self._flush()
+
+    def board(self) -> dict:
+        with self._lock:
+            return {
+                "as_of": self.as_of_iso,
+                "lookback": self.lookback,
+                "results": [self.rows[k] for k in self.order if k in self.rows],
+                "fresh": [k for k in self.order if k in self.fresh],
+                "partial": self.partial,
+                "run_id": self.run_id,
+                "run_started": self._started,
+                "ts": time.time(),
+            }
+
+    def put(self, key: str, row: dict) -> None:
+        with self._lock:
+            if key not in set(self.order):
+                return
+            self.rows[key] = row
+            self.fresh.add(key)
+            self._flush()
+
+    def finish(self) -> None:
+        with self._lock:
+            self.partial = False
+            self._flush()
+
+    def _flush(self) -> None:
+        if not self._active:
+            return
+        try:
+            cur = load_fav_board(self.uid, self.board_key)
+            if cur and cur.get("run_id") not in (None, self.run_id) and float(cur.get("run_started") or 0) > self._started:
+                self._active = False  # 더 새 분석이 시작됨
+                return
+            save_fav_board(self.uid, self.board_key, self.board())
+        except Exception:
+            pass
+
+
+
+# ── 즐겨찾기가 바뀌면 클라우드(Gist)에도 알아서 저장 (버튼을 안 눌러도) ──
+
+_REMOTE_PENDING: dict[str, dict] = {}
+_REMOTE_LOCK = threading.Lock()
+_REMOTE_WORKER_ON = False
+
+
+def _remote_worker() -> None:
+    global _REMOTE_WORKER_ON
+    time.sleep(3.0)  # 연속 변경을 한 번으로 묶는다
+    while True:
+        with _REMOTE_LOCK:
+            if not _REMOTE_PENDING:
+                _REMOTE_WORKER_ON = False
+                return
+            uid, data = _REMOTE_PENDING.popitem()
+        try:
+            save_user_prefs_remote(uid, data)
+        except Exception:
+            pass
+
+
+def schedule_remote_save(uid: str, data: dict) -> None:
+    """GITHUB_TOKEN 이 있을 때만. 화면을 막지 않게 백그라운드에서 저장한다."""
+    global _REMOTE_WORKER_ON
+    uid = normalize_uid(uid)
+    if not uid or not remote_enabled():
+        return
+    with _REMOTE_LOCK:
+        _REMOTE_PENDING[uid] = dict(data)
+        if _REMOTE_WORKER_ON:
+            return
+        _REMOTE_WORKER_ON = True
+    threading.Thread(target=_remote_worker, daemon=True).start()

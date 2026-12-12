@@ -6,6 +6,9 @@ from datetime import date, datetime, timezone
 
 import pandas as pd
 
+from .timeouts import CallTimeout, call_with_timeout
+
+YF_OPTIONS_TIMEOUT_SEC = 15.0
 OPTION_DTE_MAX = 14
 OPTION_NEAR_PCT = 0.05
 OPTION_FAR_PCT = 0.08
@@ -350,7 +353,11 @@ def fetch_option_walls(ticker: str, as_of: date, price: float) -> dict:
         walls = _fetch_yahoo_options(symbol, as_of, float(price or 0))
         if walls and not walls.get("error") and int(walls.get("chain_max_oi") or 0) > 0:
             return walls
-        yf_walls = _fetch_yf_options(symbol, as_of, float(price or 0))
+        # yfinance 옵션 조회는 시간 제한이 없어 최대 30초씩 멈출 수 있다. 15초 안에 안 오면 포기한다.
+        try:
+            yf_walls = call_with_timeout(_fetch_yf_options, YF_OPTIONS_TIMEOUT_SEC, symbol, as_of, float(price or 0))
+        except CallTimeout:
+            yf_walls = {"error": "옵션 조회 시간 초과"}
         if yf_walls and not yf_walls.get("error"):
             return yf_walls
         return walls or yf_walls or {"error": "옵션 체인 없음", "soon": False}
