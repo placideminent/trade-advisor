@@ -1046,6 +1046,11 @@ def _bootstrap_prefs() -> None:
     elif st.session_state.get("_prefs_temp_uid") != uid:
         st.session_state.pop("_prefs_temp_uid", None)
     sources = []
+    ls_token = st.session_state.pop("_prefs_ls_token", None)
+    if ls_token:
+        ls_data = decode_cookie(ls_token)
+        if ls_data and (not ls_data.get("uid") or normalize_uid(ls_data.get("uid")) == uid):
+            sources.append(ls_data)
     if cookie_data and (not cookie_data.get("uid") or cookie_data.get("uid") == uid):
         sources.append(cookie_data)
     if query_data and (not query_data.get("uid") or query_data.get("uid") == uid):
@@ -1098,6 +1103,14 @@ def _persist_prefs(rule: dict) -> None:
     except Exception:
         write_browser_store(uid, "")
     snap = snapshot_key(payload)
+    if (
+        payload.get("favorites")
+        and st.session_state.get("_prefs_temp_uid") != uid
+        and st.session_state.get("_prefs_ls_forced") != uid
+    ):
+        # 즐겨찾기가 있는 코드는 이 브라우저 기본 코드로 한 번 덮어쓴다(빈 임시 코드는 못 덮게).
+        st.session_state._prefs_ls_forced = uid
+        st.session_state._prefs_cookie_force = True
     fav_key = json.dumps(payload.get("favorites") or [], sort_keys=True, ensure_ascii=False)
     prev_fav_key = st.session_state.get("_prefs_fav_key")
     st.session_state._prefs_fav_key = fav_key
@@ -1135,14 +1148,74 @@ def _persist_prefs(rule: dict) -> None:
 
 
 def _emit_boot_restore() -> None:
-    """쿠키가 없을 때만 이 브라우저 localStorage 코드를 한 번 붙인다."""
-    if _cookie_uid() or _query_uid():
-        return
+    """(사용 안 함) 예전 주소 리다이렉트 스크립트. Streamlit Cloud 의 iframe 안에서는 실행되지 않아
+    _recover_from_browser() (localStorage 를 읽는 컴포넌트) 와 _keep_uid_in_url() 로 바꿨다."""
+    return
     html = localstorage_boot_html()
     if not html:
         return
     try:
         st.html(html, unsafe_allow_javascript=True)
+    except Exception:
+        pass
+
+
+_LS_COMPONENT = None
+
+
+def _ls_component():
+    """이 앱과 같은 출처의 iframe 에서 localStorage 의 저장 코드·설정 토큰을 읽어 파이썬으로 돌려준다.
+
+    Streamlit Community Cloud 는 프록시가 쿠키를 앱에 넘기지 않아(st.context.cookies 가 빈 값)
+    쿠키만으로는 새로고침 때 코드를 못 찾는다.
+    """
+    global _LS_COMPONENT
+    if _LS_COMPONENT is None:
+        from pathlib import Path as _Path
+
+        _LS_COMPONENT = components.declare_component(
+            "ta_ls_store", path=str(_Path(__file__).resolve().parent / "src" / "ls_component")
+        )
+    return _LS_COMPONENT
+
+
+def _recover_from_browser() -> None:
+    """임시 코드로 시작했을 때만: 브라우저에 남은 저장 코드를 읽어 와서 그 코드로 이어받는다. 화면을 막지 않는다."""
+    uid = normalize_uid(st.session_state.get("prefs_uid"))
+    temp = st.session_state.get("_prefs_temp_uid")
+    if not uid or temp != uid or st.session_state.get("_ls_checked") or _fav_list():
+        return
+    try:
+        val = _ls_component()(mode="get", key="ta_ls_get", default=None)
+    except Exception:
+        st.session_state._ls_checked = True
+        return
+    if val is None:
+        return  # 브라우저 응답 전. 응답이 오면 화면이 한 번 다시 돈다.
+    st.session_state._ls_checked = True
+    if not isinstance(val, dict):
+        return
+    saved = normalize_uid(val.get("uid"))
+    if saved and saved != uid:
+        st.session_state._prefs_ls_token = str(val.get("token") or "")
+        st.session_state._prefs_adopt = saved
+        st.session_state._prefs_boot = False
+        st.session_state._prefs_recovered = saved
+        st.rerun()
+
+
+def _keep_uid_in_url() -> None:
+    """저장 코드를 주소(?_u=)에 남긴다. 새로고침해도 주소로 같은 코드를 다시 찾는다(빈 임시 코드는 제외)."""
+    uid = normalize_uid(st.session_state.get("prefs_uid"))
+    if not uid:
+        return
+    if st.session_state.get("_prefs_temp_uid") == uid and not _fav_list():
+        return
+    try:
+        if _query_uid() != uid:
+            st.query_params[QUERY_UID] = uid
+        if QUERY_PREFS in st.query_params:
+            del st.query_params[QUERY_PREFS]
     except Exception:
         pass
 
@@ -1251,6 +1324,7 @@ except Exception as _boot_exc:
     st.session_state._prefs_await_ls = False
     if not st.session_state.get("prefs_uid"):
         st.session_state.prefs_uid = new_uid()
+        st.session_state._prefs_temp_uid = st.session_state.prefs_uid
     if not st.session_state.get("_prefs_defaults_on"):
         try:
             _apply_loaded_prefs(merge_prefs())
@@ -1259,6 +1333,10 @@ except Exception as _boot_exc:
         st.session_state._prefs_defaults_on = True
     st.session_state._prefs_boot = True
     st.warning(f"저장 불러오기를 건너뛰었습니다: {_boot_exc}")
+_recover_from_browser()
+_keep_uid_in_url()
+if st.session_state.get("_prefs_recovered") and st.session_state.get("_prefs_adopt_msg", "").endswith("저장을 불러왔습니다."):
+    st.session_state._prefs_adopt_msg = f"이 브라우저에 저장된 코드 {format_uid(st.session_state.pop('_prefs_recovered'))} 를 다시 불러왔습니다."
 _emit_ls_restore()
 
 st.markdown(
